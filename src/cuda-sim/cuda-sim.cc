@@ -37,11 +37,13 @@
 class ptx_recognizer;
 typedef void *yyscan_t;
 #include <stdio.h>
+#include <fstream>
 #include <map>
 #include <set>
 #include <sstream>
 #include "../../libcuda/gpgpu_context.h"
 #include "../abstract_hardware_model.h"
+#include "../setmaxnreg_checkpoint.h"
 #include "../gpgpu-sim/gpu-sim.h"
 #include "../gpgpusim_entrypoint.h"
 #include "../statwrapper.h"
@@ -2610,6 +2612,19 @@ void cuda_sim::gpgpu_cuda_ptx_sim_main_func(kernel_info_t &kernel,
 void functionalCoreSim::initializeCTA(unsigned ctaid_cp) {
   int ctaLiveThreads = 0;
   symbol_table *symtab = m_kernel->entry()->get_symtab();
+  checkpoint checkpoint_io;
+
+  if (resumeCTA(ctaid_cp) && m_kernel->threads_per_cta() % m_warp_size != 0) {
+    fprintf(stderr, "GPGPU-Sim: cannot resume a CTA with a partial warp\n");
+    abort();
+  }
+
+  const gpgpu_ptx_sim_info *info = ptx_sim_kernel_info(m_kernel->entry());
+  assert(info && info->regs >= 0);
+  m_register_limits.assign(m_warp_count, info->regs);
+  m_register_groups.assign((m_warp_count + 3) / 4, register_warpgroup());
+  m_register_reserved = m_warp_count * m_warp_size * ((info->regs + 3) & ~3);
+  m_register_available = 0;
 
   for (int i = 0; i < m_warp_count; i++) {
     m_warpAtBarrier[i] = false;
@@ -2625,16 +2640,53 @@ void functionalCoreSim::initializeCTA(unsigned ctaid_cp) {
                         (gpgpu_t *)m_gpu, true);
     assert(m_thread[i] != NULL && !m_thread[i]->is_done());
     char fname[2048];
-    snprintf(fname, 2048, "checkpoint_files/thread_%d_0_reg.txt", i);
-    if (m_gpu->gpgpu_ctx->func_sim->cp_cta_resume == 1)
+    snprintf(fname, 2048, "checkpoint_files/thread_%d_%u_reg.txt", i, ctaid_cp);
+    if (resumeCTA(ctaid_cp)) {
       m_thread[i]->resume_reg_thread(fname, symtab);
+      snprintf(fname, sizeof(fname), "checkpoint_files/local_mem_thread_%u_%u_reg.txt",
+               i, ctaid_cp);
+      checkpoint_io.load_global_mem(m_thread[i]->m_local_mem, fname);
+    }
     ctaLiveThreads++;
   }
 
-  for (int k = 0; k < m_warp_count; k++) createWarp(k);
+  if (resumeCTA(ctaid_cp)) {
+    char fname[2048];
+    snprintf(fname, sizeof(fname), "checkpoint_files/shared_mem_%u.txt", ctaid_cp);
+    checkpoint_io.load_global_mem(m_thread[0]->m_shared_mem, fname);
+  }
+
+  for (int k = 0; k < m_warp_count; k++) createWarp(k, ctaid_cp);
+  if (resumeCTA(ctaid_cp)) {
+    char path[2048];
+    snprintf(path, sizeof(path), "checkpoint_files/setmaxnreg_%u.txt", ctaid_cp);
+    setmaxnreg_checkpoint::state saved;
+    std::string error;
+    if (!setmaxnreg_checkpoint::read(path, m_warp_count, m_warp_size,
+                                      m_register_reserved, saved, error)) {
+      fprintf(stderr, "GPGPU-Sim: %s: %s\n", path, error.c_str());
+      abort();
+    }
+    m_register_available = saved.available;
+    m_register_limits = saved.limits;
+    for (unsigned i = 0; i < saved.groups.size(); ++i) {
+      const auto &src = saved.groups[i];
+      auto &dst = m_register_groups[i];
+      dst.pc = src.pc;
+      dst.action = static_cast<inst_t::setmaxnreg_action>(src.action);
+      dst.target = src.target;
+      dst.issued = src.issued;
+      dst.exited = src.exited;
+    }
+  }
 }
 
-void functionalCoreSim::createWarp(unsigned warpId) {
+bool functionalCoreSim::resumeCTA(unsigned ctaid) const {
+  return m_gpu->resume_option == 1 && m_kernel->get_uid() == m_gpu->resume_kernel &&
+         ctaid >= m_gpu->resume_CTA && ctaid < m_gpu->checkpoint_CTA_t;
+}
+
+void functionalCoreSim::createWarp(unsigned warpId, unsigned ctaid) {
   simt_mask_t initialMask;
   unsigned liveThreadsCount = 0;
   initialMask.set();
@@ -2650,9 +2702,9 @@ void functionalCoreSim::createWarp(unsigned warpId) {
   m_simt_stack[warpId]->launch(m_thread[warpId * m_warp_size]->get_pc(),
                                initialMask);
   char fname[2048];
-  snprintf(fname, 2048, "checkpoint_files/warp_%d_0_simt.txt", warpId);
+  snprintf(fname, 2048, "checkpoint_files/warp_%d_%u_simt.txt", warpId, ctaid);
 
-  if (m_gpu->gpgpu_ctx->func_sim->cp_cta_resume == 1) {
+  if (resumeCTA(ctaid)) {
     unsigned pc, rpc;
     m_simt_stack[warpId]->resume(fname);
     m_simt_stack[warpId]->get_pdom_stack_top_info(&pc, &rpc);
@@ -2686,7 +2738,12 @@ void functionalCoreSim::execute(int inst_count, unsigned ctaid_cp) {
       someOneLive = false;
       break;
     }
-    if (!someOneLive) break;
+    if (!someOneLive) {
+      assert(m_register_available == m_register_reserved);
+      for (const register_warpgroup &group : m_register_groups)
+        assert(group.issued == 0 && "incomplete setmaxnreg warpgroup at CTA exit");
+      break;
+    }
     if (allAtBarrier) {
       for (unsigned i = 0; i < m_warp_count; i++) m_warpAtBarrier[i] = false;
     }
@@ -2704,6 +2761,8 @@ void functionalCoreSim::execute(int inst_count, unsigned ctaid_cp) {
       (ctaid_cp >= m_gpu->checkpoint_CTA) &&
       (ctaid_cp < m_gpu->checkpoint_CTA_t)) {
     char fname[2048];
+    snprintf(fname, 2048, "checkpoint_files/setmaxnreg_%d.txt", ctaid - 1);
+    saveRegisterCheckpoint(fname);
     snprintf(fname, 2048, "checkpoint_files/shared_mem_%d.txt", ctaid - 1);
     g_checkpoint->store_global_mem(m_thread[0]->m_shared_mem, fname,
                                    (char *)"%08x");
@@ -2734,15 +2793,115 @@ void functionalCoreSim::execute(int inst_count, unsigned ctaid_cp) {
   }
 }
 
+void functionalCoreSim::saveRegisterCheckpoint(const char *path) const {
+  if (m_kernel->threads_per_cta() % m_warp_size != 0) {
+    fprintf(stderr, "GPGPU-Sim: cannot checkpoint a CTA with a partial warp\n");
+    abort();
+  }
+  for (const register_warpgroup &group : m_register_groups) {
+    if (group.exited) {
+      fprintf(stderr, "GPGPU-Sim: cannot checkpoint a CTA with exited warps\n");
+      abort();
+    }
+  }
+  for (unsigned i = 0; i < m_warp_count; ++i) {
+    unsigned remaining = m_kernel->threads_per_cta() - i * m_warp_size;
+    unsigned expected = remaining < m_warp_size ? remaining : m_warp_size;
+    if (m_warpAtBarrier[i] || m_liveThreadCount[i] != expected) {
+      fprintf(stderr, "GPGPU-Sim: cannot checkpoint a CTA with warps at a barrier or exited threads\n");
+      abort();
+    }
+  }
+  std::ofstream out(path);
+  out << m_register_limits.size() << ' ' << m_register_groups.size() << ' '
+      << m_register_reserved << ' ' << m_register_available << '\n';
+  for (unsigned limit : m_register_limits) out << limit << ' ';
+  out << '\n';
+  for (const register_warpgroup &group : m_register_groups)
+    out << group.pc << ' ' << static_cast<unsigned>(group.action) << ' '
+        << group.target << ' ' << group.issued << ' ' << group.exited << '\n';
+  out.close();
+  if (!out) {
+    fprintf(stderr, "GPGPU-Sim: failed to write register checkpoint %s\n", path);
+    abort();
+  }
+}
+
+bool functionalCoreSim::executeSetMaxNReg(unsigned warp,
+                                          const warp_inst_t &inst) {
+  const ptx_instruction *ptx = static_cast<const ptx_instruction *>(
+      m_gpu->gpgpu_ctx->ptx_fetch_inst(inst.pc));
+  const active_mask_t &active = inst.get_active_mask();
+  unsigned enabled = 0;
+  for (unsigned lane = 0; lane < m_warp_size; ++lane)
+    if (active.test(lane) &&
+        !m_thread[warp * m_warp_size + lane]->predicated_off(ptx))
+      ++enabled;
+  assert((enabled == 0 || enabled == 32) &&
+         "setmaxnreg predicate must be uniform across a full warp");
+  if (!enabled) return true;
+  assert(m_warp_size == 32 && active.count() == 32);
+  assert((warp / 4 + 1) * 4 * m_warp_size <= m_kernel->threads_per_cta() &&
+         "setmaxnreg requires a complete four-warp group");
+  register_warpgroup &group = m_register_groups[warp / 4];
+  const unsigned bit = 1u << (warp % 4);
+  assert(!(group.issued & bit));
+  assert((group.exited & ~group.issued) == 0);
+  if (group.issued) {
+    assert(group.pc == inst.pc && group.action == inst.get_setmaxnreg_action() &&
+           group.target == inst.get_setmaxnreg_target());
+  }
+  const unsigned current = m_register_limits[warp];
+  const unsigned target = inst.get_setmaxnreg_target();
+  const unsigned old_allocation = ((current + 3) & ~3) * m_warp_size;
+  const unsigned new_allocation = target * m_warp_size;
+  assert(m_register_reserved > 0 && m_register_available <= m_register_reserved);
+  if (inst.get_setmaxnreg_action() == inst_t::SETMAXNREG_DEC)
+    assert(target <= current);
+  else
+    assert(target >= current);
+  if (new_allocation > old_allocation &&
+      new_allocation - old_allocation > m_register_available)
+    return false;
+  m_register_available = m_register_available + old_allocation - new_allocation;
+  m_register_limits[warp] = target;
+  assert(m_register_available <= m_register_reserved);
+  if (!group.issued) {
+    group.pc = inst.pc;
+    group.action = inst.get_setmaxnreg_action();
+    group.target = target;
+  }
+  group.issued |= bit;
+  if (group.issued == 0xf) group.issued = 0;
+  return true;
+}
+
+void functionalCoreSim::releaseWarpRegisters(unsigned warp) {
+  register_warpgroup &group = m_register_groups[warp / 4];
+  const unsigned bit = 1u << (warp % 4);
+  assert((group.issued == 0 || (group.issued & bit)) &&
+         "warp exited without executing its warpgroup's setmaxnreg");
+  group.exited |= bit;
+  m_register_available += ((m_register_limits[warp] + 3) & ~3) * m_warp_size;
+  m_register_limits[warp] = 0;
+  assert(m_register_available <= m_register_reserved);
+}
+
 void functionalCoreSim::executeWarp(unsigned i, bool &allAtBarrier,
                                     bool &someOneLive) {
   if (!m_warpAtBarrier[i] && m_liveThreadCount[i] != 0) {
     warp_inst_t inst = getExecuteWarp(i);
+    if (inst.is_setmaxnreg() && !executeSetMaxNReg(i, inst)) {
+      someOneLive = true;
+      allAtBarrier = false;
+      return;
+    }
     execute_warp_inst_t(inst, i);
     if (inst.isatomic()) inst.do_atomic(true);
     if (inst.op == BARRIER_OP || inst.op == MEMORY_BARRIER_OP)
       m_warpAtBarrier[i] = true;
     updateSIMTStack(i, &inst);
+    if (!m_liveThreadCount[i]) releaseWarpRegisters(i);
   }
   if (m_liveThreadCount[i] > 0) someOneLive = true;
   if (!m_warpAtBarrier[i] && m_liveThreadCount[i] > 0) allAtBarrier = false;

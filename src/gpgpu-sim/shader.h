@@ -3147,6 +3147,7 @@ class shader_core_ctx : public core_t {
   void execute_setmaxnreg(warp_inst_t &inst, unsigned warp_id);
   void init_cta_registers(unsigned cta_id, unsigned start_thread,
                           unsigned padded_cta_size, kernel_info_t &kernel);
+  void restore_cta_registers(unsigned cta_id, const char *path);
   void release_warp_registers(unsigned warp_id);
 
   void create_front_pipeline();

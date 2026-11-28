@@ -18,6 +18,15 @@ A program can be run in functional simulation mode upto some point and then GPU 
 
 5. SIMT stack per warp
 
+6. `setmaxnreg` CTA reservation, pool, per-warp limits, and warpgroup participation (`setmaxnreg_<CTA>.txt`)
+
+Performance-mode resume restores this register accounting alongside the SIMT
+stacks. A checkpoint without the register-state file is rejected: earlier
+checkpoints cannot establish whether the pool was adjusted. Checkpoint creation
+also rejects CTAs with partial warps, exited threads, or warps waiting at a
+barrier, since the existing checkpoint workflow does not safely restore those
+states. Choose a checkpoint before those conditions occur.
+
 The varibales shown in the diagram can be set in gpgpusim.config file.
 
 **Whether checkpoint should be executed or not**

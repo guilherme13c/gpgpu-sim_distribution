@@ -83,6 +83,21 @@ class functionalCoreSim : public core_t {
   }
 
  private:
+  struct register_warpgroup {
+    register_warpgroup() : pc(0), action(inst_t::SETMAXNREG_NONE), target(0),
+                           issued(0), exited(0) {}
+    address_type pc;
+    inst_t::setmaxnreg_action action;
+    unsigned target, issued, exited;
+  };
+  std::vector<unsigned> m_register_limits;
+  std::vector<register_warpgroup> m_register_groups;
+  unsigned m_register_reserved = 0;
+  unsigned m_register_available = 0;
+  bool executeSetMaxNReg(unsigned warp, const warp_inst_t &inst);
+  void releaseWarpRegisters(unsigned warp);
+  bool resumeCTA(unsigned ctaid) const;
+  void saveRegisterCheckpoint(const char *path) const;
   void executeWarp(unsigned, bool &, bool &);
   // initializes threads in the CTA block which we are executing
   void initializeCTA(unsigned ctaid_cp);
@@ -94,7 +109,7 @@ class functionalCoreSim : public core_t {
   }
 
   // lunches the stack and set the threads count
-  void createWarp(unsigned warpId);
+  void createWarp(unsigned warpId, unsigned ctaid);
 
   // each warp live thread count and barrier indicator
   unsigned *m_liveThreadCount;

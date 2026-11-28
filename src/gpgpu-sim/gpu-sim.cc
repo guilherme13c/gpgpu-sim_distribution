@@ -60,6 +60,7 @@
 
 #include "../../libcuda/gpgpu_context.h"
 #include "../abstract_hardware_model.h"
+#include "../setmaxnreg_checkpoint.h"
 #include "../cuda-sim/cuda-sim.h"
 #include "../cuda-sim/cuda_device_runtime.h"
 #include "../cuda-sim/ptx-stats.h"
@@ -2042,6 +2043,31 @@ void shader_core_ctx::init_cta_registers(unsigned cta_id, unsigned start_thread,
   }
 }
 
+void shader_core_ctx::restore_cta_registers(unsigned cta_id, const char *path) {
+  cta_register_state &cta = m_cta_registers[cta_id];
+  const unsigned warp_count = (cta.thread_count + m_config->warp_size - 1) /
+                              m_config->warp_size;
+  setmaxnreg_checkpoint::state saved;
+  std::string error;
+  if (!setmaxnreg_checkpoint::read(path, warp_count, m_config->warp_size,
+                                    cta.reserved, saved, error)) {
+    fprintf(stderr, "GPGPU-Sim: %s: %s\n", path, error.c_str());
+    abort();
+  }
+  cta.available = saved.available;
+  for (unsigned i = 0; i < warp_count; ++i)
+    m_warp[cta.first_warp + i]->set_registers_per_thread(saved.limits[i]);
+  for (unsigned i = 0; i < saved.groups.size(); ++i) {
+    const auto &src = saved.groups[i];
+    auto &dst = cta.warpgroups[i];
+    dst.pc = src.pc;
+    dst.action = static_cast<inst_t::setmaxnreg_action>(src.action);
+    dst.target = src.target;
+    dst.issued_mask = src.issued;
+    dst.exited_mask = src.exited;
+  }
+}
+
 void shader_core_ctx::release_shader_resource_1block(unsigned hw_ctaid,
                                                      kernel_info_t &k) {
   if (m_config->gpgpu_concurrent_kernel_sm) {
@@ -2160,6 +2186,12 @@ void shader_core_ctx::issue_block2core(kernel_info_t &kernel) {
   function_info *kernel_func_info = kernel.entry();
   symbol_table *symtab = kernel_func_info->get_symtab();
   unsigned ctaid = kernel.get_next_cta_id_single();
+  if (m_gpu->resume_option == 1 && kernel.get_uid() == m_gpu->resume_kernel &&
+      ctaid >= m_gpu->resume_CTA && ctaid < m_gpu->checkpoint_CTA_t &&
+      cta_size % m_config->warp_size != 0) {
+    fprintf(stderr, "GPGPU-Sim: cannot resume a CTA with a partial warp\n");
+    abort();
+  }
   checkpoint *g_checkpoint = new checkpoint();
   for (unsigned i = start_thread; i < end_thread; i++) {
     m_threadState[i].m_cta_id = free_cta_hw_id;
@@ -2204,6 +2236,12 @@ void shader_core_ctx::issue_block2core(kernel_info_t &kernel) {
   // initialize the SIMT stacks and fetch hardware
   init_warps(free_cta_hw_id, start_thread, end_thread, ctaid, cta_size, kernel);
   init_cta_registers(free_cta_hw_id, start_thread, padded_cta_size, kernel);
+  if (m_gpu->resume_option == 1 && kernel.get_uid() == m_gpu->resume_kernel &&
+      ctaid >= m_gpu->resume_CTA && ctaid < m_gpu->checkpoint_CTA_t) {
+    char path[2048];
+    snprintf(path, sizeof(path), "checkpoint_files/setmaxnreg_%u.txt", ctaid);
+    restore_cta_registers(free_cta_hw_id, path);
+  }
   m_n_active_cta++;
 
   shader_CTA_count_log(m_sid, 1);
