@@ -518,7 +518,8 @@ class operand_info {
     m_is_return_var = false;
     m_immediate_address = true;
   }
-  operand_info(int x, gpgpu_context *ctx) {
+  operand_info(int x, gpgpu_context *ctx) : operand_info((long long)x, ctx) {}
+  operand_info(long long x, gpgpu_context *ctx) {
     init(ctx);
     m_is_non_arch_reg = false;
     m_addr_space = undefined_space;
@@ -869,7 +870,7 @@ class operand_info {
   bool m_operand_neg;
   addr_t m_const_mem_offset;
   union {
-    int m_int;
+    long long m_int;  // integer literal, kept at 64 bits for 64-bit ops
     unsigned int m_unsigned;
     float m_float;
     double m_double;
@@ -1082,6 +1083,7 @@ class ptx_instruction : public warp_inst_t {
   bool is_uni() const { return m_uni; }
   bool is_exit() const { return m_exit; }
   bool is_abs() const { return m_abs; }
+  bool is_shiftamt() const { return m_shiftamt; }
   bool is_neg() const { return m_neg; }
   bool is_to() const { return m_to_option; }
   unsigned cache_option() const { return m_cache_option; }
@@ -1152,6 +1154,7 @@ class ptx_instruction : public warp_inst_t {
   bool m_lo;
   bool m_exit;
   bool m_abs;
+  bool m_shiftamt;
   bool m_neg;
   bool m_uni;  // if branch instruction, this evaluates to true for uniform
                // branches (ie jumps)

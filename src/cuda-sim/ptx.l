@@ -103,6 +103,7 @@ ld.volatile TC; yylval->int_value = LD_OP; return OPCODE;
 ldu     TC; yylval->int_value = LDU_OP; return OPCODE;
 lg2	TC; yylval->int_value = LG2_OP; return OPCODE;
 mad24   TC; yylval->int_value = MAD24_OP; return OPCODE;
+match   TC; yylval->int_value = MATCH_OP; return OPCODE;
 mad     TC; yylval->int_value = MAD_OP; return OPCODE;
 madc	TC; yylval->int_value = MADC_OP; return OPCODE;
 madp	TC; yylval->int_value = MADP_OP; return OPCODE;
@@ -167,6 +168,7 @@ vote	TC; yylval->int_value = VOTE_OP; return OPCODE;
 activemask TC; yylval->int_value = ACTIVEMASK_OP; return OPCODE;
 xor     TC; yylval->int_value = XOR_OP; return OPCODE;
 nop     TC; yylval->int_value = NOP_OP; return OPCODE;
+nanosleep TC; yylval->int_value = NANOSLEEP_PTX_OP; return OPCODE;
 break  TC; yylval->int_value = BREAK_OP; return OPCODE;
 breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 
@@ -267,10 +269,10 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 
 [0-9]+\.[0-9]+ 	 TC; sscanf(yytext,"%lf", &yylval->double_value); return DOUBLE_OPERAND;
 	
-0[xX][0-9a-fA-F]+U? TC; CHECK_UNSIGNED; sscanf(yytext,"%x", &yylval->int_value); return INT_OPERAND;
+0[xX][0-9a-fA-F]+U? TC; CHECK_UNSIGNED; yylval->int64_value = (long long)strtoull(yytext, NULL, 16); return INT_OPERAND;
 0[0-7]+U?   	TC; printf("GPGPU-Sim: ERROR ** parsing octal not (yet) implemented\n"); abort(); return INT_OPERAND;
 0[bB][01]+U?  	TC; printf("GPGPU-Sim: ERROR ** parsing binary not (yet) implemented\n"); abort(); return INT_OPERAND;
-[-]?[0-9]+U?    TC; CHECK_UNSIGNED; yylval->int_value =  atoi(yytext); return INT_OPERAND;
+[-]?[0-9]+U?    TC; CHECK_UNSIGNED; yylval->int64_value = (long long)strtoull(yytext, NULL, 10); return INT_OPERAND;
 
 0[fF][0-9a-fA-F]{8}  TC; sscanf(yytext+2,"%x", (unsigned*)(void*)&yylval->float_value); return FLOAT_OPERAND;
 0[dD][0-9a-fA-F]{16}  TC; sscanf(yytext+2,"%Lx", (unsigned long long*)(void*)&yylval->double_value); return DOUBLE_OPERAND;
@@ -371,6 +373,14 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.gl    TC; return GLOBAL_OPTION;
 \.cta   TC; return CTA_OPTION;
 \.sys   TC; return SYS_OPTION;
+\.gpu   TC; return GLOBAL_OPTION; /* PTX ISA 6.0 name for the .gl scope */
+
+\.relaxed TC; return MEMORY_ORDER_OPTION;
+\.acquire TC; return MEMORY_ORDER_OPTION;
+\.release TC; return MEMORY_ORDER_OPTION;
+\.acq_rel TC; return MEMORY_ORDER_OPTION;
+
+\.shiftamt TC; return SHIFTAMT_OPTION;
 
 \.exit   TC; return EXIT_OPTION;
 

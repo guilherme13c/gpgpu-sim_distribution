@@ -847,6 +847,12 @@ void ptx_instruction::set_opcode_and_latency() {
     case MEMBAR_OP:
       op = MEMORY_BARRIER_OP;
       break;
+    case NANOSLEEP_PTX_OP:
+      // The timing model holds the warp for the given time. A duration in a
+      // register is unknown here, so that warp does not sleep.
+      op = NANOSLEEP_OP;
+      if (dst().is_literal()) m_nanosleep_ns = dst().get_int();
+      break;
     case CALL_OP: {
       if (m_is_printf || m_is_cdp) {
         op = ALU_OP;
@@ -1021,6 +1027,7 @@ void ptx_instruction::set_opcode_and_latency() {
       op = TENSOR_CORE_OP;
       break;
     case SHFL_OP:
+    case MATCH_OP:
       latency = int_latency[5];
       initiation_interval = int_init[5];
       break;
@@ -1792,13 +1799,14 @@ int tensorcore_op(int inst_opcode) {
   else
     return 0;
 }
-bool ptx_thread_info::predicated_off(const ptx_instruction *pI) {
+bool ptx_thread_info::guard_skips(const ptx_instruction *pI) {
   if (!pI->has_pred()) return false;
   const operand_info &pred = pI->get_pred();
-  ptx_reg_t value = get_operand_value(pred, pred, PRED_TYPE, this, 0);
+  ptx_reg_t pred_value = get_operand_value(pred, pred, PRED_TYPE, this, 0);
   if (pI->get_pred_mod() == -1)
-    return (value.pred & 0x0001) ^ pI->get_pred_neg();
-  return !pred_lookup(pI->get_pred_mod(), value.pred & 0x000F);
+    return (pred_value.pred & 0x0001) ^
+           pI->get_pred_neg();  // ptxplus inverts the zero flag
+  return !pred_lookup(pI->get_pred_mod(), pred_value.pred & 0x000F);
 }
 
 void ptx_thread_info::ptx_exec_inst(warp_inst_t &inst, unsigned lane_id) {
@@ -1832,7 +1840,7 @@ void ptx_thread_info::ptx_exec_inst(warp_inst_t &inst, unsigned lane_id) {
       }
     }
 
-    skip = predicated_off(pI);
+    skip = guard_skips(pI);
     int inst_opcode = pI->get_opcode();
 
     if (skip) {
@@ -1859,6 +1867,9 @@ void ptx_thread_info::ptx_exec_inst(warp_inst_t &inst, unsigned lane_id) {
       // Tensorcore is warp synchronous operation. So these instructions needs
       // to be executed only once. To make the simulation faster removing the
       // redundant tensorcore operation
+      if (inst_opcode == SHFL_OP || inst_opcode == MATCH_OP)
+        m_warp_info->set_lane(lane_id);
+
       if (!tensorcore_op(inst_opcode) ||
           ((tensorcore_op(inst_opcode)) && (lane_id == 0))) {
         switch (inst_opcode) {
@@ -2835,7 +2846,7 @@ bool functionalCoreSim::executeSetMaxNReg(unsigned warp,
   unsigned enabled = 0;
   for (unsigned lane = 0; lane < m_warp_size; ++lane)
     if (active.test(lane) &&
-        !m_thread[warp * m_warp_size + lane]->predicated_off(ptx))
+        !m_thread[warp * m_warp_size + lane]->guard_skips(ptx))
       ++enabled;
   assert((enabled == 0 || enabled == 32) &&
          "setmaxnreg predicate must be uniform across a full warp");

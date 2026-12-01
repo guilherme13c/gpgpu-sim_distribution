@@ -912,6 +912,12 @@ void addp_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case RZ_OPTION:
       fesetround(FE_TOWARDZERO);
       break;
+    case RM_OPTION:
+      fesetround(FE_DOWNWARD);
+      break;
+    case RP_OPTION:
+      fesetround(FE_UPWARD);
+      break;
     default:
       assert(0);
       break;
@@ -1009,6 +1015,12 @@ void add_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
       break;
     case RZ_OPTION:
       fesetround(FE_TOWARDZERO);
+      break;
+    case RM_OPTION:
+      fesetround(FE_DOWNWARD);
+      break;
+    case RP_OPTION:
+      fesetround(FE_UPWARD);
       break;
     default:
       assert(0);
@@ -1725,17 +1737,13 @@ void bfind_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
       thread->get_operand_value(src1, dst, i_type, thread, 1);
   const int msb = (i_type == U32_TYPE || i_type == S32_TYPE) ? 31 : 63;
 
-  unsigned long a = 0;
+  unsigned long long a = 0;
   switch (i_type) {
     case S32_TYPE:
-      a = src1_data.s32;
-      break;
     case U32_TYPE:
       a = src1_data.u32;
       break;
     case S64_TYPE:
-      a = src1_data.s64;
-      break;
     case U64_TYPE:
       a = src1_data.u64;
       break;
@@ -1744,19 +1752,19 @@ void bfind_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
       abort();
   }
 
-  // negate negative signed inputs
-  if ((i_type == S32_TYPE || i_type == S64_TYPE) && (a & (1 << msb))) {
+  // for a negative signed input, find the most significant 0 instead
+  if ((i_type == S32_TYPE || i_type == S64_TYPE) && ((a >> msb) & 1)) {
     a = ~a;
+    if (msb == 31) a &= 0xffffffffULL;
   }
   uint32_t d_data = 0xffffffff;
-  for (uint32_t i = msb; i >= 0; i--) {
-    if (a & (1 << i)) {
+  for (int i = msb; i >= 0; i--) {
+    if ((a >> i) & 1) {
       d_data = i;
       break;
     }
   }
-
-  // if (.shiftamt && d != 0xffffffff)  { d = msb - d; }
+  if (pI->is_shiftamt() && d_data != 0xffffffff) d_data = msb - d_data;
 
   // store d
   thread->set_operand_value(dst, d_data, U32_TYPE, thread, pI);
@@ -2340,6 +2348,30 @@ void cos_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   thread->set_operand_value(dst, d, i_type, thread, pI);
 }
 
+// Sets the host rounding mode for an instruction's .rn/.rz/.rm/.rp modifier
+// and returns the mode it replaced, to be restored with fesetround().
+static int set_rounding_mode(int rounding_mode) {
+  int orig_rm = fegetround();
+  switch (rounding_mode) {
+    case RZ_OPTION:
+      fesetround(FE_TOWARDZERO);
+      break;
+    case RM_OPTION:
+      fesetround(FE_DOWNWARD);
+      break;
+    case RP_OPTION:
+      fesetround(FE_UPWARD);
+      break;
+    default:
+      break;
+  }
+  return orig_rm;
+}
+
+static int set_rounding_mode(const ptx_instruction *pI) {
+  return set_rounding_mode(pI->rounding_mode());
+}
+
 ptx_reg_t chop(ptx_reg_t x, unsigned from_width, unsigned to_width, int to_sign,
                int rounding_mode, int saturation_mode) {
   switch (to_width) {
@@ -2647,24 +2679,28 @@ ptx_reg_t s2f(ptx_reg_t x, unsigned from_width, unsigned to_width, int to_sign,
       case 32:
         switch (rounding_mode) {
           case RZ_OPTION:
-            y.f32 = cuda_math::__ll2float_rz(y.s64);
+            y.f32 = cuda_math::__ll2float_rz(x.s64);
             break;
           case RN_OPTION:
-            y.f32 = cuda_math::__ll2float_rn(y.s64);
+            y.f32 = cuda_math::__ll2float_rn(x.s64);
             break;
           case RM_OPTION:
-            y.f32 = cuda_math::__ll2float_rd(y.s64);
+            y.f32 = cuda_math::__ll2float_rd(x.s64);
             break;
           case RP_OPTION:
-            y.f32 = cuda_math::__ll2float_ru(y.s64);
+            y.f32 = cuda_math::__ll2float_ru(x.s64);
             break;
           default:
             break;
         }
         break;
-      case 64:
-        y.f64 = y.s64;
-        break;  // no internal implementation found
+      case 64: {
+        int orig_rm = set_rounding_mode(rounding_mode);
+        volatile double converted = x.s64;  // before the mode is restored
+        y.f64 = converted;
+        fesetround(orig_rm);
+        break;
+      }
       default:
         assert(0);
         break;
@@ -2719,24 +2755,28 @@ ptx_reg_t u2f(ptx_reg_t x, unsigned from_width, unsigned to_width, int to_sign,
       case 32:
         switch (rounding_mode) {
           case RZ_OPTION:
-            y.f32 = cuda_math::__ull2float_rn(y.u64);
+            y.f32 = cuda_math::__ull2float_rz(x.u64);
             break;
           case RN_OPTION:
-            y.f32 = cuda_math::__ull2float_rn(y.u64);
+            y.f32 = cuda_math::__ull2float_rn(x.u64);
             break;
           case RM_OPTION:
-            y.f32 = cuda_math::__ull2float_rn(y.u64);
+            y.f32 = cuda_math::__ull2float_rd(x.u64);
             break;
           case RP_OPTION:
-            y.f32 = cuda_math::__ull2float_rn(y.u64);
+            y.f32 = cuda_math::__ull2float_ru(x.u64);
             break;
           default:
             break;
         }
         break;
-      case 64:
-        y.f64 = y.u64;
-        break;  // no internal implementation found
+      case 64: {
+        int orig_rm = set_rounding_mode(rounding_mode);
+        volatile double converted = x.u64;  // before the mode is restored
+        y.f64 = converted;
+        fesetround(orig_rm);
+        break;
+      }
       default:
         assert(0);
         break;
@@ -3203,13 +3243,19 @@ void div_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case F16_TYPE:
       data.f16 = src1_data.f16 / src2_data.f16;
       break;  // assert(0); break;
-    case F32_TYPE:
+    case F32_TYPE: {
+      int orig_rm = set_rounding_mode(pI);
       data.f32 = src1_data.f32 / src2_data.f32;
+      fesetround(orig_rm);
       break;
+    }
     case F64_TYPE:
-    case FF64_TYPE:
+    case FF64_TYPE: {
+      int orig_rm = set_rounding_mode(pI);
       data.f64 = src1_data.f64 / src2_data.f64;
+      fesetround(orig_rm);
       break;
+    }
     default:
       assert(0);
       break;
@@ -3285,6 +3331,24 @@ void isspacep_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   p.pred = t ? 1 : 0;
 
   thread->set_reg(dst.get_symbol(), p);
+}
+
+// The address an ld/st operand holds. Global and generic addresses are 64
+// bits wide. A register declared 32 bits wide can still carry bits above bit
+// 31 (32-bit arithmetic keeps its carry there), so only its low 32 bits are
+// used.
+static addr_t operand_address(const operand_info &op, const ptx_reg_t &value) {
+  if (op.get_type() == reg_t || op.get_type() == memory_t ||
+      op.get_type() == symbolic_t) {
+    const symbol *s = op.get_symbol();
+    if (s && s->type() && s->type()->get_key().is_reg()) {
+      size_t size;
+      int t;
+      type_info_key::type_decode(s->type()->get_key().scalar_type(), size, t);
+      if (size <= 32) return value.u32;
+    }
+  }
+  return value.u64;
 }
 
 void decode_space(memory_space_t &space, ptx_thread_info *thread,
@@ -3382,7 +3446,7 @@ void ld_exec(const ptx_instruction *pI, ptx_thread_info *thread) {
   unsigned vector_spec = pI->get_vector();
 
   memory_space *mem = NULL;
-  addr_t addr = src1_data.u32;
+  addr_t addr = operand_address(src1, src1_data);
 
   decode_space(space, thread, src1, mem, addr);
 
@@ -3455,7 +3519,7 @@ void mma_st_impl(const ptx_instruction *pI, core_t *core, warp_inst_t &inst) {
     memory_space_t space = pI->get_space();
 
     memory_space *mem = NULL;
-    addr_t addr = addr_reg.u32;
+    addr_t addr = operand_address(src1, addr_reg);
 
     new_addr_type mem_txn_addr[MAX_ACCESSES_PER_INSN_PER_THREAD];
     int num_mem_txn = 0;
@@ -3575,7 +3639,7 @@ void mma_ld_impl(const ptx_instruction *pI, core_t *core, warp_inst_t &inst) {
     memory_space_t space = pI->get_space();
 
     memory_space *mem = NULL;
-    addr_t addr = src1_data.u32;
+    addr_t addr = operand_address(src1, src1_data);
     smid = thread->get_hw_sid();
     if (whichspace(addr) == shared_space) {
       addr = generic_to_shared(smid, addr);
@@ -3803,11 +3867,13 @@ void mad24_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 
   assert(!pI->is_wide());
 
+  // The product is of the low 24 bits of each source (sign-extended for
+  // .s32), 48 bits wide; .hi adds c to bits 47..16 and .lo to bits 31..0.
   switch (i_type) {
     case S32_TYPE:
-      t.s64 = a.s32 * b.s32;
+      t.s64 = (long long)((int)(a.u32 << 8) >> 8) * ((int)(b.u32 << 8) >> 8);
       if (pI->is_hi()) {
-        d.s64 = (t.s64 >> 16) + c.s32;
+        d.s64 = (long long)(int)(t.s64 >> 16) + c.s32;
         if (sat_mode) {
           if (d.s64 > (int)0x7FFFFFFF)
             d.s64 = (int)0x7FFFFFFF;
@@ -3815,16 +3881,16 @@ void mad24_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
             d.s64 = (int)0x80000000;
         }
       } else if (pI->is_lo())
-        d.s64 = t.s32 + c.s32;
+        d.s64 = (int)(t.u32 + c.u32);
       else
         assert(0);
       break;
     case U32_TYPE:
-      t.u64 = a.u32 * b.u32;
+      t.u64 = (unsigned long long)(a.u32 & 0xFFFFFF) * (b.u32 & 0xFFFFFF);
       if (pI->is_hi())
-        d.u64 = (t.u64 >> 16) + c.u32;
+        d.u64 = (unsigned)((t.u64 >> 16) + c.u32);
       else if (pI->is_lo())
-        d.u64 = t.u32 + c.u32;
+        d.u64 = (unsigned)(t.u32 + c.u32);
       else
         assert(0);
       break;
@@ -3891,7 +3957,7 @@ void mad_def(const ptx_instruction *pI, ptx_thread_info *thread,
           ((long long int)(t.s32 + c.s32 + carry_bit.pred) & 0x100000000) >> 32;
       break;
     case S32_TYPE:
-      t.s64 = a.s32 * b.s32;
+      t.s64 = (long long)a.s32 * b.s32;
       if (pI->is_wide())
         d.s64 = t.s64 + c.s64 + carry_bit.pred;
       else if (pI->is_hi())
@@ -3904,9 +3970,10 @@ void mad_def(const ptx_instruction *pI, ptx_thread_info *thread,
     case S64_TYPE:
       t.s64 = a.s64 * b.s64;
       assert(!pI->is_wide());
-      assert(!pI->is_hi());
       assert(use_carry == false);
-      if (pI->is_lo())
+      if (pI->is_hi())
+        d.s64 = (long long)(((__int128)a.s64 * b.s64) >> 64) + c.s64;
+      else if (pI->is_lo())
         d.s64 = t.s64 + c.s64 + carry_bit.pred;
       else
         assert(0);
@@ -3916,7 +3983,7 @@ void mad_def(const ptx_instruction *pI, ptx_thread_info *thread,
       if (pI->is_wide())
         d.u32 = t.u32 + c.u32 + carry_bit.pred;
       else if (pI->is_hi())
-        d.u16 = (t.u32 + c.u16 + carry_bit.pred) >> 16;
+        d.u16 = (t.u32 >> 16) + c.u16 + carry_bit.pred;
       else if (pI->is_lo())
         d.u16 = t.u16 + c.u16 + carry_bit.pred;
       else
@@ -3926,11 +3993,11 @@ void mad_def(const ptx_instruction *pI, ptx_thread_info *thread,
               32;
       break;
     case U32_TYPE:
-      t.u64 = a.u32 * b.u32;
+      t.u64 = (unsigned long long)a.u32 * b.u32;
       if (pI->is_wide())
         d.u64 = t.u64 + c.u64 + carry_bit.pred;
       else if (pI->is_hi())
-        d.u32 = (t.u64 + c.u32 + carry_bit.pred) >> 32;
+        d.u32 = (t.u64 >> 32) + c.u32 + carry_bit.pred;
       else if (pI->is_lo())
         d.u32 = t.u32 + c.u32 + carry_bit.pred;
       else
@@ -3939,9 +4006,11 @@ void mad_def(const ptx_instruction *pI, ptx_thread_info *thread,
     case U64_TYPE:
       t.u64 = a.u64 * b.u64;
       assert(!pI->is_wide());
-      assert(!pI->is_hi());
       assert(use_carry == false);
-      if (pI->is_lo())
+      if (pI->is_hi())
+        d.u64 = (unsigned long long)(((unsigned __int128)a.u64 * b.u64) >> 64) +
+                c.u64;
+      else if (pI->is_lo())
         d.u64 = t.u64 + c.u64 + carry_bit.pred;
       else
         assert(0);
@@ -3956,6 +4025,12 @@ void mad_def(const ptx_instruction *pI, ptx_thread_info *thread,
           break;
         case RZ_OPTION:
           fesetround(FE_TOWARDZERO);
+          break;
+        case RM_OPTION:
+          fesetround(FE_DOWNWARD);
+          break;
+        case RP_OPTION:
+          fesetround(FE_UPWARD);
           break;
         default:
           assert(0);
@@ -3980,11 +4055,18 @@ void mad_def(const ptx_instruction *pI, ptx_thread_info *thread,
         case RZ_OPTION:
           fesetround(FE_TOWARDZERO);
           break;
+        case RM_OPTION:
+          fesetround(FE_DOWNWARD);
+          break;
+        case RP_OPTION:
+          fesetround(FE_UPWARD);
+          break;
         default:
           // assert(0);
           break;
       }
-      d.f32 = a.f32 * b.f32 + c.f32;
+      // mad.f32 on sm_20 and later, like fma.f32, rounds only once
+      d.f32 = fmaf(a.f32, b.f32, c.f32);
       if (pI->saturation_mode()) {
         if (d.f32 < 0)
           d.f32 = 0;
@@ -4004,11 +4086,17 @@ void mad_def(const ptx_instruction *pI, ptx_thread_info *thread,
         case RZ_OPTION:
           fesetround(FE_TOWARDZERO);
           break;
+        case RM_OPTION:
+          fesetround(FE_DOWNWARD);
+          break;
+        case RP_OPTION:
+          fesetround(FE_UPWARD);
+          break;
         default:
           assert(0);
           break;
       }
-      d.f64 = a.f64 * b.f64 + c.f64;
+      d.f64 = fma(a.f64, b.f64, c.f64);
       if (pI->saturation_mode()) {
         if (d.f64 < 0)
           d.f64 = 0;
@@ -4327,8 +4415,10 @@ void mul_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case S64_TYPE:
       t.s64 = a.s64 * b.s64;
       assert(!pI->is_wide());
-      // assert(!pI->is_hi());
-      d.s64 = t.s64;
+      if (pI->is_hi())
+        d.s64 = (long long)(((__int128)a.s64 * b.s64) >> 64);
+      else
+        d.s64 = t.s64;
       break;
     case U16_TYPE:
       t.u32 = ((unsigned)a.u16) * ((unsigned)b.u16);
@@ -4355,8 +4445,9 @@ void mul_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case U64_TYPE:
       t.u64 = a.u64 * b.u64;
       assert(!pI->is_wide());
-      assert(!pI->is_hi());
-      if (pI->is_lo())
+      if (pI->is_hi())
+        d.u64 = (unsigned long long)(((unsigned __int128)a.u64 * b.u64) >> 64);
+      else if (pI->is_lo())
         d.u64 = t.u64;
       else
         assert(0);
@@ -4370,6 +4461,12 @@ void mul_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
           break;
         case RZ_OPTION:
           fesetround(FE_TOWARDZERO);
+          break;
+        case RM_OPTION:
+          fesetround(FE_DOWNWARD);
+          break;
+        case RP_OPTION:
+          fesetround(FE_UPWARD);
           break;
         default:
           assert(0);
@@ -4395,6 +4492,12 @@ void mul_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
         case RZ_OPTION:
           fesetround(FE_TOWARDZERO);
           break;
+        case RM_OPTION:
+          fesetround(FE_DOWNWARD);
+          break;
+        case RP_OPTION:
+          fesetround(FE_UPWARD);
+          break;
         default:
           assert(0);
           break;
@@ -4419,6 +4522,12 @@ void mul_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
           break;
         case RZ_OPTION:
           fesetround(FE_TOWARDZERO);
+          break;
+        case RM_OPTION:
+          fesetround(FE_DOWNWARD);
+          break;
+        case RP_OPTION:
+          fesetround(FE_UPWARD);
           break;
         default:
           assert(0);
@@ -4644,8 +4753,10 @@ int prmt_mode_present(int mode) {
   }
   return returnval;
 }
-int read_byte(int mode, int control, int d_sel_index, signed long long value) {
-  int returnval = 0;
+// Byte d_sel_index of prmt's result, picked from the 8 bytes of value.
+unsigned read_byte(int mode, int control, int d_sel_index,
+                   unsigned long long value) {
+  int sel = 0;
   int prmt_f4e_mode[4][4] = {
       {0, 1, 2, 3}, {1, 2, 3, 4}, {2, 3, 4, 5}, {3, 4, 5, 6}};
   int prmt_b4e_mode[4][4] = {
@@ -4660,37 +4771,37 @@ int read_byte(int mode, int control, int d_sel_index, signed long long value) {
       {0, 1, 0, 1}, {2, 3, 2, 3}, {0, 1, 0, 1}, {2, 3, 2, 3}};
 
   if (!prmt_mode_present(mode)) {
-    if (control & 0x8) {
-      returnval = 0xff;
-    } else {
-      returnval = (value >> (8 * control)) & 0xff;
-    }
+    unsigned byte = (value >> (8 * (control & 0x7))) & 0xff;
+    // the high bit of the control asks for the byte's sign, replicated
+    if (control & 0x8) byte = (byte & 0x80) ? 0xff : 0;
+    return byte << (8 * d_sel_index);
   } else {
     switch (mode) {
       case PRMT_F4E_MODE:
-        returnval = prmt_f4e_mode[control][d_sel_index];
+        sel = prmt_f4e_mode[control][d_sel_index];
         break;
       case PRMT_B4E_MODE:
-        returnval = prmt_b4e_mode[control][d_sel_index];
+        sel = prmt_b4e_mode[control][d_sel_index];
         break;
       case PRMT_RC8_MODE:
-        returnval = prmt_rc8_mode[control][d_sel_index];
+        sel = prmt_rc8_mode[control][d_sel_index];
         break;
       case PRMT_ECL_MODE:
-        returnval = prmt_ecl_mode[control][d_sel_index];
+        sel = prmt_ecl_mode[control][d_sel_index];
         break;
       case PRMT_ECR_MODE:
-        returnval = prmt_ecr_mode[control][d_sel_index];
+        sel = prmt_ecr_mode[control][d_sel_index];
         break;
       case PRMT_RC16_MODE:
-        returnval = prmt_rc16_mode[control][d_sel_index];
+        sel = prmt_rc16_mode[control][d_sel_index];
         break;
         // Change the default from printing "ERROR" to just asserting
       default:
         assert(false);
     }
   }
-  return (returnval << 8 * d_sel_index);
+  // the tables give which byte of value to take
+  return ((value >> (8 * sel)) & 0xff) << (8 * d_sel_index);
 }
 
 void prmt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
@@ -4707,7 +4818,8 @@ void prmt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   src2_data = thread->get_operand_value(src2, dst, i_type, thread, 1);
   src3_data = thread->get_operand_value(src3, dst, i_type, thread, 1);
 
-  tmpdata.s64 = src1_data.s32 | (src2_data.s64 << 32);
+  tmpdata.u64 = (unsigned long long)src1_data.u32 |
+                ((unsigned long long)src2_data.u32 << 32);
   int ctl[4];
 
   if (!prmt_mode_present(mode)) {
@@ -4719,15 +4831,9 @@ void prmt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     ctl[0] = ctl[1] = ctl[2] = ctl[3] = (src3_data.s32 >> 0) & 0x3;
   }
 
-  data.s32 = 0;
-  data.s32 = data.s32 | read_byte(mode, ctl[0], 0, tmpdata.s64);  // First
-                                                                  // byte-0
-  data.s32 =
-      data.s32 | read_byte(mode, ctl[1], 1, tmpdata.s64);  // Second byte-1
-  data.s32 = data.s32 | read_byte(mode, ctl[2], 2, tmpdata.s64);  // Third
-                                                                  // byte-2
-  data.s32 =
-      data.s32 | read_byte(mode, ctl[3], 3, tmpdata.s64);  // Fourth byte-3
+  data.u64 = 0;
+  for (int i = 0; i < 4; i++)
+    data.u32 |= read_byte(mode, ctl[i], i, tmpdata.u64);
 
   thread->set_operand_value(dst, data, i_type, thread, pI);
 }
@@ -5369,7 +5475,7 @@ void shfl_impl(const ptx_instruction *pI, core_t *core, warp_inst_t inst) {
 
   ptx_thread_info *thread = core->get_thread_info()[tid];
   ptx_warp_info *warp_info = thread->m_warp_info;
-  int lane = warp_info->get_done_threads();
+  int lane = warp_info->get_lane();
   thread = core->get_thread_info()[tid + lane];
 
   const operand_info &dst = pI->dst();
@@ -5412,32 +5518,41 @@ void shfl_impl(const ptx_instruction *pI, core_t *core, warp_inst_t inst) {
   // copy from own lane
   if (!p) src_idx = lane;
 
+  // Lanes execute one at a time in increasing order, and a predicated-off
+  // lane leaves the active mask before the next lane runs. So when no lower
+  // lane is active, this is the first lane to execute this shfl: read every
+  // lane's source now, before any lane overwrites it.
+  bool first_lane = true;
+  for (int l = 0; l < lane; l++)
+    if (inst.active(l)) first_lane = false;
+  if (first_lane) {
+    for (unsigned l = lane; l < core->get_warp_size(); l++) {
+      if (!inst.active(l)) continue;
+      ptx_thread_info *source = core->get_thread_info()[tid + l];
+      warp_info->shfl_source(l) =
+          source->get_operand_value(src1, dst, i_type, source, 1);
+    }
+  }
+
   // copy input from lane src_idx
   ptx_reg_t data;
   if (inst.active(src_idx)) {
-    ptx_thread_info *source = core->get_thread_info()[tid + src_idx];
-    data = source->get_operand_value(src1, dst, i_type, source, 1);
+    data = warp_info->shfl_source(src_idx);
   } else {
     printf(
         "GPGPU-Sim PTX: WARNING: shfl input value unpredictable for inactive "
         "threads in a warp\n");
     data.u32 = 0;
   }
-  thread->set_operand_value(dst, data, i_type, thread, pI);
-
-  /*
-  TODO: deal with predicates appropriately using the following pseudocode:
-  if (!isGuardPredicateTrue(src_idx)) {
-          printf("GPGPU-Sim PTX: WARNING: shfl input value unpredictable for
-  predicated-off threads in a warp\n");
-  }
-  if (dest predicate selected) data.pred = p;
-  */
-
-  // keep track of the number of threads that have executed in the warp
-  warp_info->inc_done_threads();
-  if (warp_info->get_done_threads() == inst.active_count()) {
-    warp_info->reset_done_threads();
+  if (dst.get_double_operand_type() == 0) {
+    thread->set_operand_value(dst, data, i_type, thread, pI);
+  } else {
+    // "shfl d|p": d gets the value, p whether the source lane was in range.
+    // (The generic d|p handling in set_operand_value expects p|d.)
+    thread->set_reg(dst.vec_symbol(0), data);
+    ptx_reg_t in_range;
+    in_range.pred = p ? 0 : 1;  // predicates hold an inverted zero flag
+    thread->set_reg(dst.vec_symbol(1), in_range);
   }
 }
 
@@ -5674,6 +5789,7 @@ void sqrt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   unsigned i_type = pI->get_type();
   a = thread->get_operand_value(src1, dst, i_type, thread, 1);
 
+  int orig_rm = set_rounding_mode(pI);
   switch (i_type) {
     case F32_TYPE:
       if (a.f32 < 0)
@@ -5693,6 +5809,7 @@ void sqrt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
       assert(0);
       break;
   }
+  fesetround(orig_rm);
 
   thread->set_operand_value(dst, d, i_type, thread, pI);
 }
@@ -5798,7 +5915,7 @@ void st_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   unsigned vector_spec = pI->get_vector();
 
   memory_space *mem = NULL;
-  addr_t addr = addr_reg.u32;
+  addr_t addr = operand_address(dst, addr_reg);
 
   decode_space(space, thread, dst, mem, addr);
 
@@ -5907,13 +6024,19 @@ void sub_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case F16_TYPE:
       data.f16 = src1_data.f16 - src2_data.f16;
       break;  // assert(0); break;
-    case F32_TYPE:
+    case F32_TYPE: {
+      int orig_rm = set_rounding_mode(pI);
       data.f32 = src1_data.f32 - src2_data.f32;
+      fesetround(orig_rm);
       break;
+    }
     case F64_TYPE:
-    case FF64_TYPE:
+    case FF64_TYPE: {
+      int orig_rm = set_rounding_mode(pI);
       data.f64 = src1_data.f64 - src2_data.f64;
+      fesetround(orig_rm);
       break;
+    }
     default:
       assert(0);
       break;
@@ -5924,6 +6047,10 @@ void sub_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 
 void nop_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   // Do nothing
+}
+
+void nanosleep_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // A hint: the thread may sleep for up to the given time, or not at all
 }
 
 void subc_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
@@ -6413,6 +6540,73 @@ void vshr_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 }
 void vsub_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   inst_not_implemented(pI);
+}
+
+// match.any: each lane gets the mask of lanes in membermask whose value equals
+// its own. match.all: each lane gets the mask of lanes in membermask, and p
+// true, if all those lanes hold the same value; else 0 and p false. Only lanes
+// that execute the instruction take part.
+void match_impl(const ptx_instruction *pI, core_t *core, warp_inst_t inst) {
+  unsigned warp_size = core->get_warp_size();
+  int tid = (core->get_gpu()->is_functional_sim() ? inst.warp_id_func()
+                                                  : inst.warp_id()) *
+            warp_size;
+  ptx_warp_info *warp_info = core->get_thread_info()[tid]->m_warp_info;
+  unsigned lane = warp_info->get_lane();
+  ptx_thread_info *thread = core->get_thread_info()[tid + lane];
+
+  const operand_info &dst = pI->dst();
+  const operand_info &src1 = pI->src1();
+  const operand_info &src2 = pI->src2();
+  unsigned i_type = pI->get_type();
+  unsigned membermask =
+      thread->get_operand_value(src2, dst, U32_TYPE, thread, 1).u32;
+
+  // As in shfl: the first lane to execute reads every lane's value before
+  // any lane writes its destination. A lane whose guard turns it off has not
+  // left the active mask yet, so it is marked here and takes no part.
+  bool first_lane = true;
+  for (unsigned l = 0; l < lane; l++)
+    if (inst.active(l)) first_lane = false;
+  if (first_lane) {
+    unsigned executing = 0;
+    for (unsigned l = lane; l < warp_size; l++) {
+      if (!inst.active(l)) continue;
+      ptx_thread_info *t = core->get_thread_info()[tid + l];
+      if (t->guard_skips(pI)) continue;
+      executing |= 1u << l;
+      warp_info->shfl_source(l) = t->get_operand_value(src1, dst, i_type, t, 1);
+    }
+    warp_info->set_match_lanes(executing);
+  }
+
+  unsigned lanes = warp_info->get_match_lanes() & membermask;
+  unsigned long long value = warp_info->shfl_source(lane).u64;
+  if (i_type != B64_TYPE) value &= 0xFFFFFFFF;
+  unsigned same = 0;
+  for (unsigned l = 0; l < warp_size; l++) {
+    if (!(lanes & (1u << l))) continue;
+    unsigned long long v = warp_info->shfl_source(l).u64;
+    if (i_type != B64_TYPE) v &= 0xFFFFFFFF;
+    if (v == value) same |= 1u << l;
+  }
+
+  ptx_reg_t data;
+  if (pI->vote_mode() == ptx_instruction::vote_any) {
+    data.u32 = same;
+    thread->set_operand_value(dst, data, U32_TYPE, thread, pI);
+    return;
+  }
+  bool all = (same == lanes);
+  data.u32 = all ? lanes : 0;
+  if (dst.get_double_operand_type() == 0) {
+    thread->set_operand_value(dst, data, U32_TYPE, thread, pI);
+  } else {
+    thread->set_reg(dst.vec_symbol(0), data);
+    ptx_reg_t p;
+    p.pred = all ? 0 : 1;  // 0 means true (inverted zero flag)
+    thread->set_reg(dst.vec_symbol(1), p);
+  }
 }
 
 void vote_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
